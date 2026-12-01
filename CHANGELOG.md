@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.3
+
+- Retry gamma restoration in the recovery helper if the app cannot confirm it.
+- Limit the slider to the range that changes the boost while showing system EDR headroom separately.
+- Build, verify, and publish the arm64 ZIP and SHA-256 checksum through GitHub Actions.
+
 ## 1.1.2
 
 - Add an application icon with native macOS icon sizes generated during the build.

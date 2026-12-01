@@ -29,14 +29,22 @@ struct GammaSnapshot: Codable {
             actual.count == base.count && zip(actual, base).allSatisfy { abs($0 - $1 * factor) < tolerance }
         }
     }
+
+    func restoreIfOwned(factors: [Float]) -> Bool {
+        guard let current = try? Self.capture(display) else { return false }
+        guard factors.contains(where: { current.matches(self, factor: $0) }) else { return true }
+        if current.matches(self, tolerance: 0.0001) { return true }
+        return apply() == .success && ((try? Self.capture(display).matches(self)) ?? false)
+    }
 }
 
 enum BoostError: LocalizedError {
-    case gammaRead, gammaWrite, colorConflict, recoveryUnavailable, renderStalled
+    case gammaRead, gammaWrite, gammaRestore, colorConflict, recoveryUnavailable, renderStalled
     var errorDescription: String? {
         switch self {
         case .gammaRead: return "无法读取 Gamma，增强已关闭"
         case .gammaWrite: return "Gamma 写入失败，增强已关闭"
+        case .gammaRestore: return "Gamma 恢复未确认，请检查显示设置"
         case .colorConflict: return "色彩设置已变化，增强已关闭"
         case .recoveryUnavailable: return "恢复保护不可用，增强已关闭"
         case .renderStalled: return "EDR 渲染异常，增强已关闭"
@@ -63,6 +71,10 @@ final class GammaRecovery {
     private var acknowledgement = Data()
     private var finished = false
     var pid: Int32 { process.processIdentifier }
+    var recoveryResult: Bool? {
+        guard !process.isRunning else { return nil }
+        return process.terminationReason == .exit && process.terminationStatus == 0
+    }
     init(_ snapshots: [GammaSnapshot]) throws {
         process.executableURL = Bundle.main.executableURL
         process.arguments = ["--restore-gamma-on-eof"]
@@ -105,13 +117,14 @@ final class GammaRecovery {
             throw BoostError.recoveryUnavailable
         }
     }
-    func finish() {
+    func finish(retryRestore: Bool = false) {
         guard !finished else { return }
-        // The parent has restored its own tables or relinquished foreign ones.
-        // Retire the child BEFORE EOF, synchronously without waiting. Even a
-        // SIGSTOP'ed child cannot survive an immediate application exit.
         finished = true
-        if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        if process.isRunning {
+            // EOF hands off recovery. Resume a suspended helper so it can
+            // handle EOF even if the app exits immediately afterward.
+            kill(pid, retryRestore ? SIGCONT : SIGKILL)
+        }
         input.fileHandleForWriting.closeFile()
         output.fileHandleForReading.readabilityHandler = nil
         output.fileHandleForReading.closeFile()
@@ -143,13 +156,18 @@ final class GammaRecovery {
                 }
             }
         }
-        var result: Int32 = 0
-        for baseline in baselines {
-            guard let actual = try? GammaSnapshot.capture(baseline.display),
-                  (ownedFactors[baseline.display] ?? []).contains(where: { actual.matches(baseline, factor: $0) }) else { continue }
-            if baseline.apply() != .success { result = 1 }
+        // Bound recovery even if a display API stalls. This timer runs in
+        // the helper and survives the exit of the menu bar app.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { _exit(3) }
+        var remaining = baselines
+        for delay in [0.0, 0.15, 0.35] {
+            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+            remaining = remaining.filter { baseline in
+                !baseline.restoreIfOwned(factors: ownedFactors[baseline.display] ?? [])
+            }
+            if remaining.isEmpty { return 0 }
         }
-        return result
+        return 1
     }
 }
 
@@ -220,6 +238,8 @@ final class GammaBoost {
     }
     private(set) var sessions: [Session] = []
     private var recovery: GammaRecovery?
+    private var pendingRestore: GammaRecovery?
+    var isRestoring: Bool { pendingRestore != nil }
     var recoveryPID: Int32? { recovery?.pid }
     var isActive: Bool { !sessions.isEmpty }
     var frames: Int { sessions.reduce(0) { $0 + $1.view.completedFrames } }
@@ -230,7 +250,9 @@ final class GammaBoost {
         }
     }
     func start(screens: [NSScreen]) throws {
-        stop()
+        let restored = stop()
+        guard !isRestoring else { return }
+        guard restored else { throw BoostError.gammaRestore }
         guard !screens.isEmpty else { return }
         let baselines = try screens.map { try GammaSnapshot.capture(displayID($0)) }
         recovery = try GammaRecovery(baselines)
@@ -257,18 +279,22 @@ final class GammaBoost {
             }
         } catch { stop(); throw error }
     }
-    static func effectiveGain(requested: CGFloat, headroom: CGFloat) -> CGFloat {
-        guard requested.isFinite, headroom.isFinite else { return 1 }
-        return max(1, min(requested, headroom))
+    static let maxMappedGain: CGFloat = 3.2
+
+    static func adjustableLimit(headroom: CGFloat, potential: CGFloat) -> CGFloat {
+        guard headroom.isFinite, potential.isFinite else { return 1 }
+        let maximum = max(potential, maxMappedGain + 0.01)
+        guard headroom < maximum else { return 1 }
+        return max(1, min(headroom, maxMappedGain))
     }
     static func gammaFactor(gain: CGFloat, headroom: CGFloat, potential: CGFloat) -> Float {
         guard gain.isFinite, headroom.isFinite, potential.isFinite else { return 1 }
-        let reference: CGFloat = 3.2
+        let reference = maxMappedGain
         let maximum = max(potential, reference + 0.01)
         let highHeadroomRolloff = 1 - min(max((headroom - reference) / (maximum - reference), 0), 1)
         // Fixed reference span avoids dividing by near-zero live headroom.
         // The curve is continuous at EDR=1 and never magnifies tiny headroom.
-        let fraction = min((effectiveGain(requested: gain, headroom: headroom) - 1) / (reference - 1), 1)
+        let fraction = (max(1, min(gain, adjustableLimit(headroom: headroom, potential: potential))) - 1) / (reference - 1)
         return Float(1 + 0.59 * highHeadroomRolloff * fraction)
     }
     private func assertOwnership(_ session: Session) throws {
@@ -322,22 +348,36 @@ final class GammaBoost {
         }
     }
     @discardableResult func stop() -> Bool {
+        stop(restore: { $0.restoreIfOwned(factors: [$1]) })
+    }
+
+    // Allow the hardware diagnostics to exercise the fallback without
+    // relying on a real display API failure.
+    @discardableResult func stop(restore: (GammaSnapshot, Float) -> Bool) -> Bool {
         let ending = sessions
         sessions.removeAll()
         let watchdog = recovery
         recovery = nil
         var restored = true
         for session in ending {
-            // An external writer owns any different table: preserve it.
-            if let actual = try? GammaSnapshot.capture(session.baseline.display) {
-                if actual.matches(session.baseline, factor: session.factor), session.baseline.apply() != .success { restored = false }
-            } else { restored = false }
+            if !restore(session.baseline, session.factor) { restored = false }
             session.view.isPaused = true
             session.window.orderOut(nil)
             session.window.contentView = nil
         }
-        watchdog?.finish()
+        if !restored, let watchdog, watchdog.ready, watchdog.recoveryResult == nil {
+            pendingRestore = watchdog
+            watchdog.finish(retryRestore: true)
+        } else {
+            watchdog?.finish()
+        }
         return restored
+    }
+
+    func pollRestore() -> Bool? {
+        guard let result = pendingRestore?.recoveryResult else { return nil }
+        pendingRestore = nil
+        return result
     }
     deinit { stop() }
 }

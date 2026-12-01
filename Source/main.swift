@@ -52,7 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil); return
         }
         let saved = UserDefaults.standard.double(forKey: "gain")
-        gain = saved.isFinite && saved >= 1 ? min(CGFloat(saved), supportedScreens.map { $0.maximumPotentialExtendedDynamicRangeColorComponentValue }.min() ?? 1.25) : 1.25
+        gain = saved.isFinite && saved >= 1 ? min(CGFloat(saved), GammaBoost.maxMappedGain) : 1.25
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         status.button?.image = NSImage(systemSymbolName: "sun.max", accessibilityDescription: "XDR 亮度增强")
         status.button?.toolTip = "XDR 亮度增强"
@@ -127,7 +127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func stopBoost() {
         let wasUpdating = updating
         updating = true
-        if !boost.stop() { lastError = "Gamma 恢复未确认，请检查显示设置" }
+        if !boost.stop() && !boost.isRestoring { lastError = BoostError.gammaRestore.localizedDescription }
         updating = wasUpdating
     }
     func fail(_ error: Error) {
@@ -139,6 +139,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     func maintenance() {
         guard !updating else { return }
+        if let restored = boost.pollRestore() {
+            if restored {
+                reconcile()
+            } else {
+                fail(BoostError.gammaRestore)
+            }
+            return
+        }
         do {
             try boost.checkIntegrity()
             try boost.repairStalledTriggers()
@@ -157,13 +165,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updating = true
         let screens = supportedScreens
         if enabled && !sleeping && !tooHot && !screens.isEmpty {
-            if !boost.isActive || !boost.matchesScreens(screens) {
+            if !boost.isRestoring && (!boost.isActive || !boost.matchesScreens(screens)) {
                 lastError = nil
                 do { try boost.start(screens: screens) }
                 catch { lastError = error.localizedDescription; enabled = false; boost.stop() }
             }
         } else {
-            if !boost.stop() { lastError = "Gamma 恢复未确认，请检查显示设置" }
+            stopBoost()
         }
         updating = false
         refresh()
@@ -175,23 +183,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         toggleItem.title = enabled ? "关闭额外亮度" : "开启额外亮度"
         updateSliderRange()
         status.button?.image = NSImage(systemSymbolName: enabled && boost.isActive ? "sun.max.fill" : "sun.max", accessibilityDescription: "XDR 亮度增强")
-        if let lastError { infoItem.stringValue = lastError }
+        if boost.isRestoring { infoItem.stringValue = "正在恢复屏幕色彩设置…" }
+        else if let lastError { infoItem.stringValue = lastError }
         else if supportedScreens.isEmpty { infoItem.stringValue = "当前内置屏幕没有可用 EDR 空间" }
         else if enabled && tooHot { infoItem.stringValue = "温度较高，增强已暂停" }
         else if enabled && sleeping { infoItem.stringValue = "睡眠期间已暂停" }
         else if let screen = supportedScreens.first {
-            infoItem.stringValue = String(format: "系统当前 EDR 上限  %.2f×%@", Double(screen.maximumExtendedDynamicRangeColorComponentValue), enabled ? " · 已开启" : "")
+            infoItem.stringValue = String(format: "系统 EDR 余量  %.2f×", Double(screen.maximumExtendedDynamicRangeColorComponentValue))
         }
     }
     func updateSliderRange() {
         // Potential headroom is not currently usable headroom. Wait for EDR activation.
-        let limit = supportedScreens.map { Double($0.maximumExtendedDynamicRangeColorComponentValue) }.min() ?? 1
+        let limit = supportedScreens.map {
+            GammaBoost.adjustableLimit(headroom: $0.maximumExtendedDynamicRangeColorComponentValue,
+                                      potential: $0.maximumPotentialExtendedDynamicRangeColorComponentValue)
+        }.min() ?? 1
         let active = enabled && boost.isActive && !sleeping && !tooHot && limit > 1.001
         slider.isEnabled = active
-        let upper = active ? limit : max(Double(gain), 1.25)
+        let upper = active ? Double(limit) : Double(GammaBoost.maxMappedGain)
         if slider.maxValue != upper { slider.maxValue = upper }
-        if abs(slider.doubleValue - Double(gain)) > 0.00001 { slider.doubleValue = Double(gain) }
-        let effective = GammaBoost.effectiveGain(requested: gain, headroom: CGFloat(limit))
+        let effective = min(gain, limit)
+        let displayed = active ? effective : gain
+        if abs(slider.doubleValue - Double(displayed)) > 0.00001 { slider.doubleValue = Double(displayed) }
         gainLabel.stringValue = active && effective + 0.001 < gain
             ? String(format: "目标 %.2f× · 当前可用 %.2f×", Double(gain), Double(effective))
             : String(format: "目标增强  %.2f×", Double(gain))
@@ -201,7 +214,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             catch { updating = false; fail(error); return }
             updating = false
         }
-        slider.toolTip = active ? String(format: "目标范围：1.00–%.2f×；Gamma 映射，非实测物理倍率", limit) : "开启增强后，按系统当前 EDR 上限开放滑杆"
+        slider.toolTip = active ? String(format: "当前可调范围：1.00–%.2f×", Double(limit)) : "等待可用的亮度增强范围"
     }
     @objc func toggle() {
         enabled.toggle()

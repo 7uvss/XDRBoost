@@ -37,3 +37,5 @@ Include the application version, macOS version, Mac model, and reproducible step
 ## Versions and licensing
 
 When publishing a release, update the version and build number in `Info.plist` together with `CHANGELOG.md`. Update `THIRD_PARTY_NOTICES.md` when adding adapted code, and preserve GPLv3 licensing obligations.
+
+Push a matching `vX.Y.Z` tag to publish a GitHub Release. The workflow builds the app, verifies the extracted ZIP, and publishes it with its SHA-256 checksum. Run `./build.sh` and `./package.sh` to verify packaging locally.

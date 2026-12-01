@@ -23,7 +23,12 @@ final class BoostDiagnostics {
         record("REFERENCE_MAX", abs(GammaBoost.gammaFactor(gain: 3.2, headroom: 3.2, potential: 16) - 1.59) < 0.001)
         app.gain = 3.2
         app.updateSliderRange()
-        record("USER_TARGET_RETAINED", app.gain == 3.2 && GammaBoost.effectiveGain(requested: app.gain, headroom: 1.02) == 1.02)
+        record("USER_TARGET_RETAINED", app.gain == 3.2 && GammaBoost.adjustableLimit(headroom: 1.02, potential: 16) == 1.02)
+        let cap = GammaBoost.adjustableLimit(headroom: 6, potential: 16)
+        record("SLIDER_CAP_MATCHES_CURVE", cap == 3.2
+               && GammaBoost.gammaFactor(gain: cap, headroom: 6, potential: 16) > GammaBoost.gammaFactor(gain: 2.5, headroom: 6, potential: 16)
+               && GammaBoost.gammaFactor(gain: cap, headroom: 6, potential: 16) == GammaBoost.gammaFactor(gain: 6, headroom: 6, potential: 16)
+               && GammaBoost.adjustableLimit(headroom: 16, potential: 16) == 1)
         app.gain = 1.1
         app.enabled = true
         app.reconcile()
@@ -109,7 +114,25 @@ final class BoostDiagnostics {
         record("NONBLOCKING_STOP", elapsed < 0.25 && !app.boost.isActive)
         later(1.3) { [self] in
             record("HUNG_CHILD_REAPED", kill(pid, 0) != 0)
-            finish()
+            restoreFallbackCheck()
+        }
+    }
+    private func restoreFallbackCheck() {
+        app.enabled = true
+        app.lastError = nil
+        app.reconcile()
+        later(1.5) { [self] in
+            let gammaWasBoosted = app.boost.sessions.contains { $0.factor > 1.001 }
+            app.enabled = false
+            let restoredByParent = app.boost.stop(restore: { _, _ in false })
+            let delegated = app.boost.isRestoring
+            later(2.3) { [self] in
+                let restored = !baselines.isEmpty && baselines.allSatisfy {
+                    (try? GammaSnapshot.capture($0.display).matches($0)) ?? false
+                }
+                record("RESTORE_FALLBACK", gammaWasBoosted && !restoredByParent && delegated && restored)
+                finish()
+            }
         }
     }
     private func finish() {
