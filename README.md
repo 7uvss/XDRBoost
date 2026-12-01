@@ -45,4 +45,4 @@ Quit the app before `--self-test`; it briefly changes display brightness. CI che
 
 ## License
 
-[GPL-3.0](LICENSE). EDR and gamma techniques are adapted from [BrightXDR](https://github.com/starkdmi/BrightXDR) and [BrightIntosh](https://github.com/niklasr22/BrightIntosh). See [third-party notices](THIRD_PARTY_NOTICES.md).
+[GPL-3.0](LICENSE) with a [section 7(b) attribution notice](ATTRIBUTION.md) for original XDRBoost contributions. See [third-party notices](THIRD_PARTY_NOTICES.md) for BrightXDR and BrightIntosh credits.

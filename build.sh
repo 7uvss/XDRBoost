@@ -1,4 +1,5 @@
 #!/bin/zsh
+# GPL-3.0. See ATTRIBUTION.md for the section 7(b) notice on XDRBoost contributions.
 set -euo pipefail
 cd "${0:A:h}"
 APP="$PWD/XDRBoost.app"
@@ -14,6 +15,6 @@ done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 swiftc -O -swift-version 5 -target arm64-apple-macos13.0 Source/*.swift -o "$APP/Contents/MacOS/XDRBoost" -framework AppKit -framework MetalKit
 cp Info.plist "$APP/Contents/Info.plist"
-cp LICENSE THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/"
+cp LICENSE ATTRIBUTION.md THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/"
 codesign --force --sign - "$APP"
 echo "Built: $APP"

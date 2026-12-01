@@ -1,4 +1,5 @@
 #!/bin/zsh
+# GPL-3.0. See ATTRIBUTION.md for the section 7(b) notice on XDRBoost contributions.
 set -euo pipefail
 
 ROOT="${0:A:h}"
@@ -14,6 +15,7 @@ trap 'rm -rf -- "$STAGING"' EXIT
 EXTRACTED="$STAGING/extracted/XDRBoost.app"
 plutil -lint "$EXTRACTED/Contents/Info.plist"
 test -s "$EXTRACTED/Contents/Resources/AppIcon.icns"
+cmp "$ROOT/ATTRIBUTION.md" "$EXTRACTED/Contents/Resources/ATTRIBUTION.md"
 test "$(lipo -archs "$EXTRACTED/Contents/MacOS/XDRBoost")" = arm64
 codesign --verify --strict --verbose=2 "$EXTRACTED"
 (cd "$STAGING" && shasum -a 256 "$ARCHIVE" > SHA256SUMS.txt)

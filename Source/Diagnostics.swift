@@ -1,4 +1,5 @@
 // Regression diagnostics. Run --self-test after quitting the normal application.
+// GPL-3.0. See ATTRIBUTION.md for the section 7(b) notice on XDRBoost contributions.
 import AppKit
 import Darwin
 

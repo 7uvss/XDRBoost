@@ -1,5 +1,6 @@
 // XDRBoost, GPL-3.0. Tiny EDR trigger + gamma technique informed by
 // BrightIntosh (Niklas Rousset). See THIRD_PARTY_NOTICES.md.
+// See ATTRIBUTION.md for the section 7(b) notice on original XDRBoost contributions.
 import AppKit
 import MetalKit
 import Darwin
