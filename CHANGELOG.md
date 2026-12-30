@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.4
+
+- Stop background polling when the boost is off and the controls are closed.
+- Redraw the one-pixel EDR trigger once per health check. Skip redundant menu bar updates and screen queries.
+- Coalesce slider and display events, apply the final target, and save it after dragging.
+- Prevent the recovery helper from retaining old messages during long sessions.
+- Distinguish delayed timers from stalled GPU work and wait for a successful frame before reapplying gamma after a repair.
+- Include the XDRBoost attribution notice in the app bundle.
+
 ## 1.1.3
 
 - Retry gamma restoration in the recovery helper if the app cannot confirm it.

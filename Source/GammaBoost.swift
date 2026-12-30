@@ -5,6 +5,27 @@ import AppKit
 import MetalKit
 import Darwin
 
+// Read each display property once per update. The UI and the gamma calculation
+// must use the same amount of live headroom, especially during EDR transitions.
+struct BoostDisplay {
+    let id: CGDirectDisplayID
+    let frame: NSRect
+    let headroom: CGFloat
+    let potential: CGFloat
+
+    init?(_ screen: NSScreen) {
+        id = displayID(screen)
+        guard CGDisplayIsBuiltin(id) != 0 else { return nil }
+        potential = screen.maximumPotentialExtendedDynamicRangeColorComponentValue
+        guard potential.isFinite, potential > 1 else { return nil }
+        frame = screen.frame
+        let live = screen.maximumExtendedDynamicRangeColorComponentValue
+        headroom = live.isFinite ? max(1, live) : 1
+    }
+
+    var limit: CGFloat { GammaBoost.adjustableLimit(headroom: headroom, potential: potential) }
+}
+
 struct GammaSnapshot: Codable {
     let display: CGDirectDisplayID
     let red: [Float]
@@ -14,21 +35,36 @@ struct GammaSnapshot: Codable {
         // Extended-range writes were verified with 256 entries on this Mac.
         let size: UInt32 = 256
         var red = [Float](repeating: 0, count: Int(size))
-        var green = red, blue = red
+        var green = [Float](repeating: 0, count: Int(size))
+        var blue = [Float](repeating: 0, count: Int(size))
         var count: UInt32 = 0
         let result = CGGetDisplayTransferByTable(display, size, &red, &green, &blue, &count)
-        guard result == .success, count >= 2 else { throw BoostError.gammaRead }
-        return GammaSnapshot(display: display, red: Array(red.prefix(Int(count))), green: Array(green.prefix(Int(count))), blue: Array(blue.prefix(Int(count))))
+        guard result == .success, count >= 2, count <= size else { throw BoostError.gammaRead }
+        if count < size {
+            red.removeLast(Int(size - count))
+            green.removeLast(Int(size - count))
+            blue.removeLast(Int(size - count))
+        }
+        return GammaSnapshot(display: display, red: red, green: green, blue: blue)
     }
     @discardableResult func apply(_ factor: Float = 1) -> CGError {
+        guard (2...256).contains(red.count), red.count == green.count, red.count == blue.count,
+              factor.isFinite else { return .illegalArgument }
+        if factor == 1 {
+            return CGSetDisplayTransferByTable(display, UInt32(red.count), red, green, blue)
+        }
         let r = red.map { $0 * factor }, g = green.map { $0 * factor }, b = blue.map { $0 * factor }
         return CGSetDisplayTransferByTable(display, UInt32(r.count), r, g, b)
     }
     func matches(_ original: GammaSnapshot, factor: Float = 1, tolerance: Float = 0.003) -> Bool {
-        let pairs = [(red, original.red), (green, original.green), (blue, original.blue)]
-        return pairs.allSatisfy { actual, base in
-            actual.count == base.count && zip(actual, base).allSatisfy { abs($0 - $1 * factor) < tolerance }
+        func matchesChannel(_ actual: [Float], _ base: [Float]) -> Bool {
+            guard actual.count == base.count else { return false }
+            for i in actual.indices {
+                guard abs(actual[i] - base[i] * factor) < tolerance else { return false }
+            }
+            return true
         }
+        return matchesChannel(red, original.red) && matchesChannel(green, original.green) && matchesChannel(blue, original.blue)
     }
 
     func restoreIfOwned(factors: [Float]) -> Bool {
@@ -67,6 +103,7 @@ final class GammaRecovery {
     private let process = Process()
     private let input = Pipe()
     private let output = Pipe()
+    private let encoder = JSONEncoder()
     private let started = ProcessInfo.processInfo.systemUptime
     private(set) var ready = false
     private var acknowledgement = Data()
@@ -76,7 +113,7 @@ final class GammaRecovery {
         guard !process.isRunning else { return nil }
         return process.terminationReason == .exit && process.terminationStatus == 0
     }
-    init(_ snapshots: [GammaSnapshot]) throws {
+    init(_ snapshots: [GammaSnapshot], onReady: @escaping () -> Void) throws {
         process.executableURL = Bundle.main.executableURL
         process.arguments = ["--restore-gamma-on-eof"]
         process.standardInput = input
@@ -86,15 +123,24 @@ final class GammaRecovery {
         input.fileHandleForReading.closeFile()
         output.fileHandleForWriting.closeFile()
         let fd = input.fileHandleForWriting.fileDescriptor
-        _ = fcntl(fd, F_SETNOSIGPIPE, 1)
-        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETNOSIGPIPE, 1) == 0,
+              fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            finish()
+            throw BoostError.recoveryUnavailable
+        }
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let bytes = handle.availableData
-            guard !bytes.isEmpty else { handle.readabilityHandler = nil; return }
+            guard let bytes = try? handle.read(upToCount: 6), !bytes.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, !self.finished, !self.ready else { return }
                 self.acknowledgement.append(bytes)
-                if self.acknowledgement.starts(with: Data("READY\n".utf8)) { self.ready = true }
+                if self.acknowledgement == Data("READY\n".utf8) {
+                    self.ready = true
+                    onReady()
+                }
             }
         }
         do { try send(RecoveryMessage(command: "init", snapshots: snapshots)) }
@@ -102,7 +148,7 @@ final class GammaRecovery {
     }
     private func send(_ message: RecoveryMessage) throws {
         guard !finished, process.isRunning else { throw BoostError.recoveryUnavailable }
-        var data = try JSONEncoder().encode(message)
+        var data = try encoder.encode(message)
         data.append(10)
         // The init message precedes any writes to the display. A partial init
         // safely aborts startup. Subsequent prepare/disarm messages fit PIPE_BUF.
@@ -133,18 +179,23 @@ final class GammaRecovery {
     deinit { finish() }
 
     static func runHelper() -> Int32 {
+        let input = FileHandle.standardInput
+        let decoder = JSONDecoder()
         var pending = Data()
         var baselines: [GammaSnapshot] = []
         var ownedFactors: [CGDirectDisplayID: [Float]] = [:]
         while true {
-            let chunk = FileHandle.standardInput.availableData
+            // This process has no AppKit event loop to drain autoreleased
+            // pipe buffers. Release each read before waiting for more input.
+            let chunk = autoreleasepool { input.availableData }
             if chunk.isEmpty { break }
             pending.append(chunk)
             guard pending.count < 256_000 else { return 2 }
-            while let newline = pending.firstIndex(of: 10) {
-                let line = pending.prefix(upTo: newline)
-                pending.removeSubrange(...newline)
-                guard let message = try? JSONDecoder().decode(RecoveryMessage.self, from: line) else { return 2 }
+            var start = pending.startIndex
+            while let newline = pending[start...].firstIndex(of: 10) {
+                let line = pending[start..<newline]
+                start = pending.index(after: newline)
+                guard let message = try? decoder.decode(RecoveryMessage.self, from: line) else { return 2 }
                 switch message.command {
                 case "init":
                     baselines = message.snapshots ?? []
@@ -156,6 +207,8 @@ final class GammaRecovery {
                 default: return 2
                 }
             }
+            // Compact once per read, preserving a partial message for the next read.
+            pending.removeSubrange(..<start)
         }
         // Bound recovery even if a display API stalls. This timer runs in
         // the helper and survives the exit of the menu bar app.
@@ -174,41 +227,46 @@ final class GammaRecovery {
 
 final class EDRTriggerView: MTKView, MTKViewDelegate {
     private let queue: MTLCommandQueue
+    private(set) var inFlightSince: TimeInterval?
     private(set) var completedFrames = 0
-    private(set) var lastSuccess: TimeInterval?
     private(set) var consecutiveFailures = 0
     private(set) var renderingError: String?
     init(triggerFrame frame: NSRect) throws {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { throw BoostError.renderStalled }
         self.queue = queue
         super.init(frame: frame, device: device)
+        // The pixel is static. Share the integrity timer instead of running
+        // an independent display link for the lifetime of the boost.
+        isPaused = true
+        enableSetNeedsDisplay = false
         colorPixelFormat = .rgba16Float
         colorspace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
         autoResizeDrawable = false
         drawableSize = CGSize(width: 1, height: 1)
         clearColor = MTLClearColorMake(1.6, 1.6, 1.6, 1)
-        preferredFramesPerSecond = 3
         guard let metal = layer as? CAMetalLayer else { throw BoostError.renderStalled }
         metal.wantsExtendedDynamicRangeContent = true
         delegate = self
     }
     required init(coder: NSCoder) { fatalError("unsupported") }
     func draw(in view: MTKView) {
+        guard inFlightSince == nil else { return }
         guard let pass = currentRenderPassDescriptor, let drawable = currentDrawable,
               let buffer = queue.makeCommandBuffer(), let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else {
             consecutiveFailures += 1
             return
         }
         encoder.endEncoding()
+        inFlightSince = ProcessInfo.processInfo.systemUptime
         buffer.present(drawable)
         buffer.addCompletedHandler { [weak self] command in
             let success = command.status == .completed
-            let error = command.error?.localizedDescription ?? "Metal command buffer did not complete"
+            let error = success ? nil : command.error?.localizedDescription ?? "Metal command buffer did not complete"
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.inFlightSince = nil
                 if success {
                     self.completedFrames += 1
-                    self.lastSuccess = ProcessInfo.processInfo.systemUptime
                     self.consecutiveFailures = 0
                     self.renderingError = nil
                 } else {
@@ -245,18 +303,18 @@ final class GammaBoost {
     var isActive: Bool { !sessions.isEmpty }
     var frames: Int { sessions.reduce(0) { $0 + $1.view.completedFrames } }
     var renderingErrors: [String] { sessions.compactMap { $0.view.renderingError } }
-    func matchesScreens(_ screens: [NSScreen]) -> Bool {
+    func matchesScreens(_ screens: [BoostDisplay]) -> Bool {
         sessions.count == screens.count && zip(sessions, screens).allSatisfy {
-            $0.baseline.display == displayID($1) && $0.frame == $1.frame
+            $0.baseline.display == $1.id && $0.frame == $1.frame
         }
     }
-    func start(screens: [NSScreen]) throws {
+    func start(screens: [BoostDisplay], onReady: @escaping () -> Void) throws {
         let restored = stop()
         guard !isRestoring else { return }
         guard restored else { throw BoostError.gammaRestore }
         guard !screens.isEmpty else { return }
-        let baselines = try screens.map { try GammaSnapshot.capture(displayID($0)) }
-        recovery = try GammaRecovery(baselines)
+        let baselines = try screens.map { try GammaSnapshot.capture($0.id) }
+        recovery = try GammaRecovery(baselines, onReady: onReady)
         do {
             for (screen, baseline) in zip(screens, baselines) {
                 let frame = NSRect(x: screen.frame.minX, y: screen.frame.maxY - 1, width: 1, height: 1)
@@ -317,30 +375,37 @@ final class GammaBoost {
         }
         sessions[index].factor = factor
     }
-    func apply(gain: CGFloat, screens: [NSScreen]) throws {
+    func apply(gain: CGFloat, screens: [BoostDisplay], maintenance: Bool) throws {
         try recovery?.checkHealth()
         guard recovery?.ready == true else { return }
+        if maintenance { try repairStalledTriggers() }
         for index in sessions.indices {
-            guard let screen = screens.first(where: { displayID($0) == sessions[index].baseline.display }) else { continue }
-            let factor = Self.gammaFactor(gain: gain, headroom: screen.maximumExtendedDynamicRangeColorComponentValue, potential: screen.maximumPotentialExtendedDynamicRangeColorComponentValue)
-            if abs(sessions[index].factor - factor) >= 0.0005 { try setFactor(index, factor) }
+            let session = sessions[index]
+            guard let screen = screens.first(where: { $0.id == session.baseline.display }) else { continue }
+            // Wait for the first successful frame, including after a repair.
+            let factor = session.view.completedFrames == 0 ? 1
+                : Self.gammaFactor(gain: gain, headroom: screen.headroom, potential: screen.potential)
+            if abs(session.factor - factor) >= 0.0005 || (factor == 1 && session.factor != 1) {
+                try setFactor(index, factor) // Also checks ownership immediately before writing.
+            } else if maintenance {
+                try assertOwnership(session)
+            }
+            if maintenance { session.view.draw() }
         }
-    }
-    func checkIntegrity() throws {
-        try recovery?.checkHealth()
-        for session in sessions { try assertOwnership(session) }
     }
     func repairStalledTriggers(now: TimeInterval = ProcessInfo.processInfo.systemUptime) throws {
         for index in sessions.indices {
             let session = sessions[index]
             guard now - session.started >= 5 else { continue }
-            let stalled = now - (session.view.lastSuccess ?? session.started) > 4 || session.view.consecutiveFailures >= 3
+            // A delayed maintenance timer says nothing about the GPU. Only
+            // time out work actually submitted to Metal.
+            let timedOut = session.view.inFlightSince.map { now - $0 > 4 } ?? false
+            let stalled = timedOut || session.view.consecutiveFailures >= 3
             guard stalled else { continue }
             guard session.repairs < 1 else { throw BoostError.renderStalled }
             // Release the gamma boost before replacing a failed EDR source.
             try setFactor(index, 1)
             let view = try EDRTriggerView(triggerFrame: NSRect(origin: .zero, size: session.window.frame.size))
-            session.view.isPaused = true
             session.window.contentView = view
             sessions[index].view = view
             sessions[index].started = ProcessInfo.processInfo.systemUptime
@@ -362,7 +427,6 @@ final class GammaBoost {
         var restored = true
         for session in ending {
             if !restore(session.baseline, session.factor) { restored = false }
-            session.view.isPaused = true
             session.window.orderOut(nil)
             session.window.contentView = nil
         }

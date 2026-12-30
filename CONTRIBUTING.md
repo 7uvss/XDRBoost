@@ -38,4 +38,4 @@ Include the application version, macOS version, Mac model, and reproducible step
 
 When publishing a release, update the version and build number in `Info.plist` together with `CHANGELOG.md`. Update `THIRD_PARTY_NOTICES.md` when adding adapted code, and preserve GPLv3 licensing obligations.
 
-Push a matching `vX.Y.Z` tag to publish a GitHub Release. The workflow builds the app, verifies the extracted ZIP, and publishes it with its SHA-256 checksum. Run `./build.sh` and `./package.sh` to verify packaging locally.
+Run `./build.sh` and `./package.sh` to verify packaging locally. Push a matching `vX.Y.Z` tag to publish a GitHub Release. Alternatively, push the version change to `main` with the exact commit subject `Release XDRBoost vX.Y.Z`. This requires a change to `Info.plist` and creates the tag only after the build and archive checks pass. Both paths publish the arm64 ZIP and SHA-256 checksum for the tagged commit.

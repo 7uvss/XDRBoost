@@ -2,6 +2,8 @@ name: Publish macOS release
 
 on:
   push:
+    branches: [main]
+    paths: [Info.plist]
     tags: ['v[0-9]*']
 
 permissions:
@@ -9,6 +11,9 @@ permissions:
 
 jobs:
   release:
+    if: >-
+      github.event.deleted == false &&
+      (github.ref_type == 'tag' || startsWith(github.event.head_commit.message, 'Release XDRBoost v'))
     runs-on: macos-latest
     timeout-minutes: 10
     permissions:
@@ -27,7 +32,12 @@ jobs:
           version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           tag="v$version"
-          if [[ "$GITHUB_REF_NAME" != "$tag" ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            if [[ "$(git log -1 --format=%s)" != "Release XDRBoost $tag" ]]; then
+              echo "::error::The release subject must match Info.plist ($tag)."
+              exit 1
+            fi
+          elif [[ "$GITHUB_REF" != "refs/tags/$tag" ]]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match Info.plist ($tag)."
             exit 1
           fi
@@ -46,20 +56,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          refs="$(git ls-remote --exit-code --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")"
-          target="$(awk 'END {print $1}' <<< "$refs")"
-          if [[ "$target" != "$(git rev-parse HEAD)" ]]; then
-            echo "::error::$TAG no longer points to the built commit."
-            exit 1
-          fi
-
           notes="$(mktemp)"
           awk -v version="$VERSION" '
             $0 == "## " version { found=1; next }
             found && /^## / { exit }
             found { print }
           ' CHANGELOG.md > "$notes"
-          if ! [[ -s "$notes" ]]; then
+          if ! grep -q '[^[:space:]]' "$notes"; then
             echo "::error::Missing changelog entry for $VERSION."
             exit 1
           fi
@@ -72,5 +75,24 @@ jobs:
           This build uses ad hoc signing and has no Apple notarization ticket.
           Verify the download with the attached SHA256SUMS.txt.
           NOTES
+
+          built="$(git rev-parse HEAD)"
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            main="$(git ls-remote --exit-code --heads origin refs/heads/main | cut -f1)"
+            if [[ "$built" != "$main" ]]; then
+              echo "::error::main moved during the build."
+              exit 1
+            fi
+            if [[ -z "$(git ls-remote --tags origin "refs/tags/$TAG")" ]]; then
+              gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f "ref=refs/tags/$TAG" -f "sha=$built" --silent
+            fi
+          fi
+          refs="$(git ls-remote --exit-code --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")"
+          target="$(awk 'END {print $1}' <<< "$refs")"
+          if [[ "$target" != "$built" ]]; then
+            echo "::error::$TAG does not point to the built commit."
+            exit 1
+          fi
           gh release create "$TAG" "dist/XDRBoost-$VERSION-macOS-arm64.zip" dist/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "XDRBoost $VERSION" --notes-file "$notes"

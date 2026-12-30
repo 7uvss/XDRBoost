@@ -15,7 +15,10 @@ trap 'rm -rf -- "$STAGING"' EXIT
 EXTRACTED="$STAGING/extracted/XDRBoost.app"
 plutil -lint "$EXTRACTED/Contents/Info.plist"
 test -s "$EXTRACTED/Contents/Resources/AppIcon.icns"
-cmp "$ROOT/ATTRIBUTION.md" "$EXTRACTED/Contents/Resources/ATTRIBUTION.md"
+cmp "$ROOT/Info.plist" "$EXTRACTED/Contents/Info.plist"
+for notice in LICENSE ATTRIBUTION.md THIRD_PARTY_NOTICES.md; do
+    cmp "$ROOT/$notice" "$EXTRACTED/Contents/Resources/$notice"
+done
 test "$(lipo -archs "$EXTRACTED/Contents/MacOS/XDRBoost")" = arm64
 codesign --verify --strict --verbose=2 "$EXTRACTED"
 (cd "$STAGING" && shasum -a 256 "$ARCHIVE" > SHA256SUMS.txt)

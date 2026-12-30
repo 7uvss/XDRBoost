@@ -17,7 +17,21 @@ func displayID(_ screen: NSScreen) -> CGDirectDisplayID {
 
 var verificationStatus: Int32 = 0
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    private struct PanelState: Equatable {
+        let enabled: Bool
+        let active: Bool
+        let gain: CGFloat
+        let headroom: CGFloat?
+        let limit: CGFloat
+        let message: String?
+    }
+
+    private var lastPanel: PanelState?
+    private var iconActive = false
+    private var panelVisible = false
+    private var saveTimer: Timer?
+    private(set) var pendingUpdate: Timer?
     var status: NSStatusItem!
     let boost = GammaBoost()
     var updating = false
@@ -29,7 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var resumeWork: DispatchWorkItem?
     var diagnostic: BoostDiagnostics?
     var gain: CGFloat = 1.25
-    var timer: Timer?
+    private(set) var timer: Timer?
     let popover = NSPopover()
     var toggleItem: NSButton!
     var infoItem: NSTextField!
@@ -39,9 +53,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var selfTesting = CommandLine.arguments.contains("--self-test")
     var lastError: String?
 
-    var supportedScreens: [NSScreen] {
-        NSScreen.screens.filter { CGDisplayIsBuiltin(displayID($0)) != 0 && $0.maximumPotentialExtendedDynamicRangeColorComponentValue > 1 }
-    }
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Prevent duplicate controls and competing Gamma sessions.
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "local.XDRBoost")
@@ -91,6 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentViewController = controller
         popover.contentSize = panel.frame.size
         popover.behavior = .transient
+        popover.delegate = self
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(thermalChanged), name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
         let center = NSWorkspace.shared.notificationCenter
@@ -107,9 +119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         observe(NSWorkspace.screensDidWakeNotification) { $0.displaySleeping = false }
         observe(NSWorkspace.sessionDidResignActiveNotification) { $0.sessionInactive = true }
         observe(NSWorkspace.sessionDidBecomeActiveNotification) { $0.sessionInactive = false }
-        timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.maintenance() }
-        RunLoop.main.add(timer!, forMode: .common)
-        refresh()
+        _ = ProcessInfo.processInfo.thermalState // Begin observing thermal changes before the first boost.
         if selfTesting {
             diagnostic = BoostDiagnostics(self)
             diagnostic?.run()
@@ -117,142 +127,209 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if CommandLine.arguments.contains("--crash-test-child") {
             gain = 1.1; enabled = true; reconcile()
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [self] in
-                refresh()
+                reconcile()
                 print("CRASH_TEST_READY factors=\(boost.sessions.map { $0.factor })")
                 fflush(stdout)
                 _exit(42) // Deliberately bypass cleanup to exercise the recovery child.
             }
         }
     }
-    var tooHot: Bool { ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical }
-    func stopBoost() {
-        let wasUpdating = updating
-        updating = true
+    private var tooHot: Bool {
+        let state = ProcessInfo.processInfo.thermalState
+        return state == .serious || state == .critical
+    }
+
+    // Common modes keep the final slider event and recovery checks live during tracking.
+    private func schedule(after interval: TimeInterval, repeating: Bool = false,
+                          _ action: @escaping (AppDelegate) -> Void) -> Timer {
+        let timer = Timer(fire: Date(timeIntervalSinceNow: interval), interval: interval, repeats: repeating) { [weak self] _ in
+            if let self { action(self) }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        return timer
+    }
+
+    private func updateMaintenanceTimer() {
+        let needed = boost.isActive || boost.isRestoring || (panelVisible && !sleeping)
+        if needed && timer == nil {
+            timer = schedule(after: 1, repeating: true) { $0.maintenance() }
+            timer?.tolerance = 0.1
+        } else if !needed {
+            timer?.invalidate()
+            timer = nil
+        }
+    }
+
+    // One trailing update per frame. Later events replace the target without
+    // deferring the deadline, so continuous dragging never starves the display.
+    private func scheduleUpdate() {
+        guard pendingUpdate == nil else { return }
+        pendingUpdate = schedule(after: 1.0 / 60) { $0.reconcile() }
+    }
+
+    private func persistGain() {
+        guard let saveTimer else { return }
+        saveTimer.invalidate()
+        self.saveTimer = nil
+        if !selfTesting { UserDefaults.standard.set(Double(gain), forKey: "gain") }
+    }
+
+    private func stopBoost() {
         if !boost.stop() && !boost.isRestoring { lastError = BoostError.gammaRestore.localizedDescription }
-        updating = wasUpdating
     }
-    func fail(_ error: Error) {
-        lastError = error.localizedDescription
-        enabled = false
+
+    func maintenance() { reconcile(maintenance: true) }
+
+    private func environmentChanged() {
         resumeWork?.cancel()
-        stopBoost()
-        refresh()
-    }
-    func maintenance() {
-        guard !updating else { return }
-        if let restored = boost.pollRestore() {
-            if restored {
-                reconcile()
-            } else {
-                fail(BoostError.gammaRestore)
-            }
+        resumeWork = nil
+        guard enabled, !sleeping, !tooHot, !boost.isActive else {
+            reconcile()
             return
         }
-        do {
-            try boost.checkIntegrity()
-            try boost.repairStalledTriggers()
-            refresh()
-        } catch { fail(error) }
-    }
-    func environmentChanged() {
-        resumeWork?.cancel()
-        if sleeping || tooHot { reconcile(); return }
-        let work = DispatchWorkItem { [weak self] in self?.reconcile() }
+        let work = DispatchWorkItem { [weak self] in
+            self?.resumeWork = nil
+            self?.reconcile()
+        }
         resumeWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
-    func reconcile() {
+
+    func reconcile(maintenance: Bool = false) {
         guard !updating else { return }
         updating = true
-        let screens = supportedScreens
-        if enabled && !sleeping && !tooHot && !screens.isEmpty {
-            if !boost.isRestoring && (!boost.isActive || !boost.matchesScreens(screens)) {
-                lastError = nil
-                do { try boost.start(screens: screens) }
-                catch { lastError = error.localizedDescription; enabled = false; boost.stop() }
+        defer { updating = false }
+        pendingUpdate?.invalidate()
+        pendingUpdate = nil
+
+        let hot = enabled && tooHot
+        let shouldRun = enabled && !sleeping && !hot && resumeWork == nil
+        let showPanel = panelVisible || selfTesting
+        let screens = (shouldRun || showPanel) ? NSScreen.screens.compactMap(BoostDisplay.init) : []
+        do {
+            if boost.pollRestore() == false { throw BoostError.gammaRestore }
+            if shouldRun && !screens.isEmpty && !boost.isRestoring {
+                if !boost.matchesScreens(screens) {
+                    lastError = nil
+                    // Apply the latest target as soon as recovery is armed.
+                    try boost.start(screens: screens) { [weak self] in self?.scheduleUpdate() }
+                }
+                try boost.apply(gain: gain, screens: screens, maintenance: maintenance)
+            } else if boost.isActive {
+                stopBoost()
             }
-        } else {
+        } catch {
+            lastError = error.localizedDescription
+            enabled = false
             stopBoost()
         }
-        updating = false
-        refresh()
-    }
-    func refresh() {
-        guard status != nil else { return }
-        toggleItem.state = enabled ? .on : .off
-        toggleItem.isEnabled = !supportedScreens.isEmpty
-        toggleItem.title = enabled ? "关闭额外亮度" : "开启额外亮度"
-        updateSliderRange()
-        status.button?.image = NSImage(systemSymbolName: enabled && boost.isActive ? "sun.max.fill" : "sun.max", accessibilityDescription: "XDR 亮度增强")
-        if boost.isRestoring { infoItem.stringValue = "正在恢复屏幕色彩设置…" }
-        else if let lastError { infoItem.stringValue = lastError }
-        else if supportedScreens.isEmpty { infoItem.stringValue = "当前内置屏幕没有可用 EDR 空间" }
-        else if enabled && tooHot { infoItem.stringValue = "温度较高，增强已暂停" }
-        else if enabled && sleeping { infoItem.stringValue = "睡眠期间已暂停" }
-        else if let screen = supportedScreens.first {
-            infoItem.stringValue = String(format: "系统 EDR 余量  %.2f×", Double(screen.maximumExtendedDynamicRangeColorComponentValue))
+
+        if !enabled {
+            resumeWork?.cancel()
+            resumeWork = nil
         }
+        updateMaintenanceTimer()
+        if iconActive != boost.isActive {
+            iconActive = boost.isActive
+            status.button?.image = NSImage(systemSymbolName: iconActive ? "sun.max.fill" : "sun.max",
+                                           accessibilityDescription: "XDR 亮度增强")
+        }
+        if showPanel { updatePanel(screens, hot: hot) }
     }
-    func updateSliderRange() {
-        // Potential headroom is not currently usable headroom. Wait for EDR activation.
-        let limit = supportedScreens.map {
-            GammaBoost.adjustableLimit(headroom: $0.maximumExtendedDynamicRangeColorComponentValue,
-                                      potential: $0.maximumPotentialExtendedDynamicRangeColorComponentValue)
-        }.min() ?? 1
-        let active = enabled && boost.isActive && !sleeping && !tooHot && limit > 1.001
-        slider.isEnabled = active
-        let upper = active ? Double(limit) : Double(GammaBoost.maxMappedGain)
-        if slider.maxValue != upper { slider.maxValue = upper }
+
+    private func updatePanel(_ screens: [BoostDisplay], hot: Bool) {
+        let message: String?
+        if boost.isRestoring { message = "正在恢复屏幕色彩设置…" }
+        else if let lastError { message = lastError }
+        else if screens.isEmpty { message = "当前内置屏幕没有可用 EDR 空间" }
+        else if hot { message = "温度较高，增强已暂停" }
+        else if enabled && sleeping { message = "睡眠期间已暂停" }
+        else { message = nil }
+
+        let limit = screens.map { $0.limit }.min() ?? 1
+        let active = boost.isActive && limit > 1.001
+        let state = PanelState(enabled: enabled, active: active, gain: gain,
+                               headroom: screens.first?.headroom, limit: limit, message: message)
+        guard state != lastPanel else { return }
+        if lastPanel?.enabled != enabled {
+            toggleItem.state = enabled ? .on : .off
+            toggleItem.title = enabled ? "关闭额外亮度" : "开启额外亮度"
+        }
+        // Allow disabling a paused session even if the built-in display disappeared.
+        toggleItem.isEnabled = enabled || !screens.isEmpty
+        if lastPanel?.active != active || lastPanel?.limit != limit {
+            slider.isEnabled = active
+            let upper = Double(active ? limit : GammaBoost.maxMappedGain)
+            if slider.maxValue != upper { slider.maxValue = upper }
+            slider.toolTip = active ? String(format: "当前可调范围：1.00–%.2f×", Double(limit)) : "等待可用的亮度增强范围"
+        }
         let effective = min(gain, limit)
-        let displayed = active ? effective : gain
-        if abs(slider.doubleValue - Double(displayed)) > 0.00001 { slider.doubleValue = Double(displayed) }
-        gainLabel.stringValue = active && effective + 0.001 < gain
+        let displayed = Double(active ? effective : gain)
+        if abs(slider.doubleValue - displayed) > 0.00001 { slider.doubleValue = displayed }
+        let label = active && effective + 0.001 < gain
             ? String(format: "目标 %.2f× · 当前可用 %.2f×", Double(gain), Double(effective))
             : String(format: "目标增强  %.2f×", Double(gain))
-        if enabled && boost.isActive && !sleeping && !tooHot && !updating {
-            updating = true
-            do { try boost.apply(gain: gain, screens: supportedScreens) }
-            catch { updating = false; fail(error); return }
-            updating = false
+        if gainLabel.stringValue != label { gainLabel.stringValue = label }
+        if lastPanel?.headroom != state.headroom || lastPanel?.message != message {
+            infoItem.stringValue = message ?? String(format: "系统 EDR 余量  %.2f×", Double(state.headroom ?? 1))
         }
-        slider.toolTip = active ? String(format: "当前可调范围：1.00–%.2f×", Double(limit)) : "等待可用的亮度增强范围"
+        lastPanel = state
     }
+
     @objc func toggle() {
         enabled.toggle()
         if enabled { lastError = nil }
         reconcile()
     }
-    @objc func reset() { enabled = false; reconcile() }
+    func reset() { enabled = false; reconcile() }
+
     @objc func slide(_ sender: NSSlider) {
-        gain = CGFloat(min(max(sender.doubleValue, 1), slider.maxValue))
-        UserDefaults.standard.set(Double(gain), forKey: "gain")
-        do { try boost.apply(gain: gain, screens: supportedScreens) }
-        catch { fail(error); return }
-        gainLabel.stringValue = String(format: "目标增强  %.2f×", Double(gain))
+        guard slider.isEnabled, boost.isActive, sender.doubleValue.isFinite else { return }
+        let target = CGFloat(min(max(sender.doubleValue, 1), slider.maxValue))
+        guard gain != target else { return }
+        gain = target
+        scheduleUpdate()
+        if let saveTimer {
+            saveTimer.fireDate = Date(timeIntervalSinceNow: 0.25)
+        } else {
+            saveTimer = schedule(after: 0.25) { $0.persistGain() }
+        }
     }
     @objc func screensChanged() {
-        // EDR headroom updates also post this notification: only rebuild for actual topology changes.
-        guard !updating else { return }
-        if enabled && !sleeping && !tooHot && !boost.matchesScreens(supportedScreens) { reconcile() }
-        else { refresh() }
+        // A single EDR ramp may generate many notifications with identical values.
+        guard !updating, !sleeping, enabled || panelVisible else { return }
+        scheduleUpdate()
     }
-    @objc func thermalChanged() { reconcile() }
+    @objc func thermalChanged() {
+        if Thread.isMainThread { reconcile() }
+        else { DispatchQueue.main.async { [weak self] in self?.reconcile() } }
+    }
     @objc func quit() { NSApp.terminate(nil) }
     @objc func showControls() {
         if popover.isShown { popover.performClose(nil); return }
         guard let button = status.button else { return }
-        refresh()
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
     }
+    func popoverWillShow(_ notification: Notification) {
+        panelVisible = true
+        reconcile()
+    }
+    func popoverDidClose(_ notification: Notification) {
+        panelVisible = false
+        persistGain()
+        updateMaintenanceTimer()
+    }
     func applicationWillTerminate(_ notification: Notification) {
+        updating = true
         resumeWork?.cancel()
+        pendingUpdate?.invalidate()
         timer?.invalidate()
+        persistGain()
         stopBoost()
         for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
     }
-
 }
 
 if CommandLine.arguments.contains("--restore-gamma-on-eof") {
