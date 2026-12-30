@@ -11,7 +11,8 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
+    # Give reruns a different runner pool during native arm64 capacity shortages.
+    runs-on: ${{ github.run_attempt == '1' && 'macos-latest' || 'macos-26-intel' }}
     timeout-minutes: 10
     steps:
       - name: Check out source

@@ -3,7 +3,7 @@ name: Publish macOS release
 on:
   push:
     branches: [main]
-    paths: [Info.plist]
+    paths: [Info.plist, .github/workflows/release.yml]
     tags: ['v[0-9]*']
 
 permissions:
@@ -14,7 +14,8 @@ jobs:
     if: >-
       github.event.deleted == false &&
       (github.ref_type == 'tag' || startsWith(github.event.head_commit.message, 'Release XDRBoost v'))
-    runs-on: macos-latest
+    # Cross-compile with the same arm64 target if the native pool is busy with CI.
+    runs-on: ${{ github.run_attempt == '1' && 'macos-26-intel' || 'macos-latest' }}
     timeout-minutes: 10
     permissions:
       contents: write
